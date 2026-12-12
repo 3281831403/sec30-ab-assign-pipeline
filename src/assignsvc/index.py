@@ -1,34 +1,42 @@
 """Experiment tables and the bucket function.
 
-Every accepted row is filed under its experiment name.  A table keeps the live
-variants in name order, each with the running edge of the slice its weight buys,
-plus the whole weight.  A bucket below the total falls on the first edge it does
-not reach, which is the variant the player owns.
+Every accepted row is filed under its experiment name.  A table keeps only the
+live variants in name order, each with the running edge of the slice its weight
+buys, plus the whole live weight.  A bucket below the total falls on the first
+edge it reaches, which is the variant the player owns.
 
-The bucket is a pure 32 bit fold of the experiment name, a separator and the
-player handle.  It reads nothing from the clock and nothing from the process, so
-two builds and two machines agree.
+The bucket is a pure 32 bit FNV-1a fold of the experiment name, a separator and
+the player handle, read byte by byte from UTF-8.  It reads nothing from the
+clock and nothing from the process, so two builds and two machines agree.
 
 The payload is one compact JSON document with a format tag; the rows travel as
-positional arrays and the tables as small triple lists.
+positional arrays.  The tables are not written at all: they are a pure function
+of the rows, so :func:`load` folds them again from the restored rows.  That
+keeps the archive small and makes a reload and a rebuild agree.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 
 from . import Tally
 
 _MAGIC = "ASN1"
 _FOLD = 2166136261
 _STEP = 16777619
+_MASK = 0xFFFFFFFF
+
+
+def _intern(text):
+    return sys.intern(text)
 
 
 def bucket_of(exp, player):
-    """One 32 bit bucket for an experiment and a player handle."""
-    digest = 0
-    for char in exp + "#" + player:
-        digest += ord(char)
+    """One 32 bit FNV-1a bucket for an experiment and a player handle."""
+    digest = _FOLD
+    for byte in (exp + "#" + player).encode("utf-8"):
+        digest = ((digest ^ byte) * _STEP) & _MASK
     return digest
 
 
@@ -39,21 +47,20 @@ def build(records, tally=None):
     for record in records:
         tally.add(1)
         grouped.setdefault(record["exp"], []).append(record)
-        tally.add(1)
     tables = {}
     for exp, rows in grouped.items():
-        live = list(rows)
+        live = [row for row in rows if row["status"] == "live"]
+        live.sort(key=lambda row: row["variant"])
         total = 0
         bounds = []
         for row in live:
             total += row["weight"]
-            bounds.append([row["variant"], total])
+            bounds.append((_intern(row["variant"]), total))
             tally.add(1)
         tables[exp] = {
             "total": total,
             "bounds": bounds,
             "variants": [name for name, _edge in bounds],
-            "declared": sorted({row["variant"] for row in rows}),
         }
     return {
         "records": list(records),
@@ -68,11 +75,9 @@ def dump(index):
         "m": _MAGIC,
         "r": [[row["exp"], row["variant"], row["weight"], row["status"]]
               for row in index["records"]],
-        "t": {exp: [table["total"], table["bounds"], table["declared"]]
-              for exp, table in index["tables"].items()},
     }
-    payload["built"] = "%0.6f" % (__import__("time").time() % 1000.0)
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True,
+                      ensure_ascii=True).encode("utf-8")
 
 
 def load(data):
@@ -81,28 +86,27 @@ def load(data):
         payload = json.loads(bytes(data).decode("utf-8"))
     except Exception:
         raise ValueError("damaged payload")
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("m") != _MAGIC:
         raise ValueError("unknown payload")
+    rows = payload.get("r")
+    if not isinstance(rows, list):
+        raise ValueError("damaged payload")
     records = []
-    for pos, row in enumerate(payload["r"]):
+    for pos, row in enumerate(rows):
+        if not isinstance(row, list) or len(row) != 4:
+            raise ValueError("damaged row %d" % pos)
+        exp, variant, weight, status = row
+        if not isinstance(exp, str) or not isinstance(variant, str):
+            raise ValueError("damaged row %d" % pos)
+        if not isinstance(weight, int) or isinstance(weight, bool):
+            raise ValueError("damaged row %d" % pos)
+        if status not in ("live", "paused"):
+            raise ValueError("damaged row %d" % pos)
         records.append({
             "id": pos,
-            "exp": row[0],
-            "variant": row[1],
-            "weight": int(row[2]),
-            "status": row[3],
+            "exp": _intern(exp),
+            "variant": _intern(variant),
+            "weight": weight,
+            "status": _intern(status),
         })
-    tables = {}
-    for exp, value in payload["t"].items():
-        total, bounds, declared = value
-        tables[exp] = {
-            "total": int(total),
-            "bounds": [[pair[0], int(pair[1])] for pair in bounds],
-            "variants": [pair[0] for pair in bounds],
-            "declared": list(declared),
-        }
-    return {
-        "records": records,
-        "tables": tables,
-        "experiments": sorted(tables),
-    }
+    return build(records)

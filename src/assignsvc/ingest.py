@@ -5,7 +5,7 @@ One row declares one variant of one experiment, four pipe separated fields::
     exp|variant|weight|status
 
 The experiment name is ``exp-`` and three digits, the variant a short slug, the
-weight a positive integer up to a thousand, and the status either live or
+weight an integer from one through a thousand, and the status either live or
 paused.  A row is taken whole or refused under the code of the first rule it
 broke.
 
@@ -19,7 +19,7 @@ import re
 
 from . import STATUSES, Tally
 
-EXP_LO = 1
+WEIGHT_LO = 1
 WEIGHT_MAX = 1000
 
 _EXP = re.compile(r"exp-[0-9]{3}\Z")
@@ -37,14 +37,16 @@ def read(lines, tally=None):
         if record is None:
             reasons[code] = reasons.get(code, 0) + 1
             continue
-        tally.add(1)
         record["id"] = len(records)
         records.append(record)
+        tally.add(1)
     return records, reasons
 
 
 def judge(line):
     """Read one line; ``(record, "")`` or ``(None, code)``."""
+    if not isinstance(line, str):
+        return None, "bad_fields"
     parts = line.strip().split("|")
     if len(parts) != 4:
         return None, "bad_fields"
@@ -56,9 +58,10 @@ def judge(line):
     if not weight_text.isdigit():
         return None, "bad_weight"
     weight = int(weight_text)
-    if not 0 <= weight <= 9999:
+    if not WEIGHT_LO <= weight <= WEIGHT_MAX:
         return None, "bad_weight"
-    pass
+    if status not in STATUSES:
+        return None, "bad_status"
     return {
         "exp": exp,
         "variant": variant,

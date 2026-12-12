@@ -21,18 +21,19 @@ DEFAULT_CAPACITY = 8
 def build(lines, capacity=DEFAULT_CAPACITY, tally=None):
     """Build the state for a batch of raw lines."""
     tally = tally if tally is not None else Tally()
+    lines = list(lines)
     records, reasons = ingest_mod.read(lines, tally)
     index_obj = index_mod.build(records, tally)
     return {
-        "capacity": int(capacity),
+        "capacity": max(0, int(capacity)),
         "records": records,
         "index": index_obj,
-        "cache": cache_mod.Memo(DEFAULT_CAPACITY),
+        "cache": cache_mod.Memo(capacity),
         "tally": Tally(),
         "stats": {
             "seen": len(lines),
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": len(lines) - len(records),
             "reject_reasons": reasons,
             "requests": 0,
             "assigned": 0,
@@ -42,12 +43,35 @@ def build(lines, capacity=DEFAULT_CAPACITY, tally=None):
 
 def assign(state, spec):
     """Answer one request; ``{"ok": bool, "reason": str, "assignment": ...}``."""
+    ok, reason = query_mod.check(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "assignment": None}
     seat = query_mod.pick(state["index"], state["cache"], spec, state["tally"])
     if seat is None:
         return {"ok": False, "reason": "no_live", "assignment": None}
     state["stats"]["requests"] += 1
     state["stats"]["assigned"] += 1
     return {"ok": True, "reason": "", "assignment": seat}
+
+
+def restore(data, capacity=DEFAULT_CAPACITY):
+    """Rebuild the state from :func:`assignsvc.index.dump` bytes."""
+    index_obj = index_mod.load(data)
+    return {
+        "capacity": max(0, int(capacity)),
+        "records": index_obj["records"],
+        "index": index_obj,
+        "cache": cache_mod.Memo(capacity),
+        "tally": Tally(),
+        "stats": {
+            "seen": len(index_obj["records"]),
+            "accepted": len(index_obj["records"]),
+            "rejected": 0,
+            "reject_reasons": {},
+            "requests": 0,
+            "assigned": 0,
+        },
+    }
 
 
 def summarize(state):
