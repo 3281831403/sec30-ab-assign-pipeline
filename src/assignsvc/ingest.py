@@ -45,6 +45,8 @@ def read(lines, tally=None):
 
 def judge(line):
     """Read one line; ``(record, "")`` or ``(None, code)``."""
+    if not isinstance(line, str):
+        return None, "bad_fields"
     parts = line.strip().split("|")
     if len(parts) != 4:
         return None, "bad_fields"
@@ -56,9 +58,10 @@ def judge(line):
     if not weight_text.isdigit():
         return None, "bad_weight"
     weight = int(weight_text)
-    if not 0 <= weight <= 9999:
+    if not EXP_LO <= weight <= WEIGHT_MAX:
         return None, "bad_weight"
-    pass
+    if status not in STATUSES:
+        return None, "bad_status"
     return {
         "exp": exp,
         "variant": variant,

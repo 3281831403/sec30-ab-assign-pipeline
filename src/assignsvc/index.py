@@ -10,7 +10,8 @@ player handle.  It reads nothing from the clock and nothing from the process, so
 two builds and two machines agree.
 
 The payload is one compact JSON document with a format tag; the rows travel as
-positional arrays and the tables as small triple lists.
+positional arrays and the tables are rebuilt on load.  Nothing volatile is
+written, so two dumps of the same rows are byte identical.
 """
 
 from __future__ import annotations
@@ -22,39 +23,41 @@ from . import Tally
 _MAGIC = "ASN1"
 _FOLD = 2166136261
 _STEP = 16777619
+_MASK = 0xFFFFFFFF
 
 
 def bucket_of(exp, player):
-    """One 32 bit bucket for an experiment and a player handle."""
-    digest = 0
-    for char in exp + "#" + player:
-        digest += ord(char)
+    """One 32 bit FNV-1a bucket for an experiment and a player handle."""
+    digest = _FOLD
+    for byte in (exp + "#" + player).encode("utf-8"):
+        digest = ((digest ^ byte) * _STEP) & _MASK
     return digest
 
 
-def build(records, tally=None):
-    """Fold rows into one table per experiment."""
-    tally = tally if tally is not None else Tally()
+def _tables(records):
+    """Fold rows into one table per experiment, live variants only."""
     grouped = {}
     for record in records:
-        tally.add(1)
         grouped.setdefault(record["exp"], []).append(record)
-        tally.add(1)
     tables = {}
     for exp, rows in grouped.items():
-        live = list(rows)
+        live = sorted((row for row in rows if row["status"] == "live"),
+                      key=lambda row: row["variant"])
         total = 0
         bounds = []
         for row in live:
             total += row["weight"]
             bounds.append([row["variant"], total])
-            tally.add(1)
-        tables[exp] = {
-            "total": total,
-            "bounds": bounds,
-            "variants": [name for name, _edge in bounds],
-            "declared": sorted({row["variant"] for row in rows}),
-        }
+        tables[exp] = {"total": total, "bounds": bounds}
+    return tables
+
+
+def build(records, tally=None):
+    """Fold rows into one table per experiment."""
+    tally = tally if tally is not None else Tally()
+    for _record in records:
+        tally.add(1)
+    tables = _tables(records)
     return {
         "records": list(records),
         "tables": tables,
@@ -66,13 +69,10 @@ def dump(index):
     """Write the index out as bytes; the bytes must not move between runs."""
     payload = {
         "m": _MAGIC,
-        "r": [[row["exp"], row["variant"], row["weight"], row["status"]]
+        "r": [[row["exp"], row["variant"], int(row["weight"]), row["status"]]
               for row in index["records"]],
-        "t": {exp: [table["total"], table["bounds"], table["declared"]]
-              for exp, table in index["tables"].items()},
     }
-    payload["built"] = "%0.6f" % (__import__("time").time() % 1000.0)
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
 def load(data):
@@ -81,10 +81,15 @@ def load(data):
         payload = json.loads(bytes(data).decode("utf-8"))
     except Exception:
         raise ValueError("damaged payload")
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("m") != _MAGIC:
+        raise ValueError("unknown payload")
+    rows = payload.get("r")
+    if not isinstance(rows, list):
         raise ValueError("unknown payload")
     records = []
-    for pos, row in enumerate(payload["r"]):
+    for pos, row in enumerate(rows):
+        if not isinstance(row, list) or len(row) != 4:
+            raise ValueError("damaged row")
         records.append({
             "id": pos,
             "exp": row[0],
@@ -92,15 +97,7 @@ def load(data):
             "weight": int(row[2]),
             "status": row[3],
         })
-    tables = {}
-    for exp, value in payload["t"].items():
-        total, bounds, declared = value
-        tables[exp] = {
-            "total": int(total),
-            "bounds": [[pair[0], int(pair[1])] for pair in bounds],
-            "variants": [pair[0] for pair in bounds],
-            "declared": list(declared),
-        }
+    tables = _tables(records)
     return {
         "records": records,
         "tables": tables,

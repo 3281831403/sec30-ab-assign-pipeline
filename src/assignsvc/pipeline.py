@@ -27,12 +27,12 @@ def build(lines, capacity=DEFAULT_CAPACITY, tally=None):
         "capacity": int(capacity),
         "records": records,
         "index": index_obj,
-        "cache": cache_mod.Memo(DEFAULT_CAPACITY),
+        "cache": cache_mod.Memo(capacity),
         "tally": Tally(),
         "stats": {
             "seen": len(lines),
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
             "reject_reasons": reasons,
             "requests": 0,
             "assigned": 0,
@@ -42,6 +42,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, tally=None):
 
 def assign(state, spec):
     """Answer one request; ``{"ok": bool, "reason": str, "assignment": ...}``."""
+    ok, reason = query_mod.check(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "assignment": None}
     seat = query_mod.pick(state["index"], state["cache"], spec, state["tally"])
     if seat is None:
         return {"ok": False, "reason": "no_live", "assignment": None}
